@@ -265,6 +265,8 @@ function partInfo(t) {
   const list = t.partOf ? S.data.transactions.filter(x => x.partOf === t.partOf) : [];
   return list.length > 1 ? { total: sum(list, x => x.amount), paid: sum(list.filter(x => x.paid), x => x.amount) } : null;
 }
+/** Small icon on entries with notes (t.details; t.note is the description). */
+const detailsMark = t => (t.details ? ` <span class="has-notes" role="img" aria-label="Has notes">${ic('note', 13)}</span>` : '');
 function partTag(t) {
   const p = partInfo(t);
   if (!p) return '';
@@ -724,7 +726,7 @@ function pendingRow(p) {
         ${catIcon(c, '', p.type)}
         <span class="row-text">
           <span class="row-title">${esc(p.note || c.name)}</span>
-          <span class="row-sub">${when}${p.custom ? ' <span class="tag">Changed</span>' : ''}${partTag(p)}${projectTag(p)}</span>
+          <span class="row-sub">${when}${p.custom ? ' <span class="tag">Changed</span>' : ''}${partTag(p)}${projectTag(p)}${detailsMark(p)}</span>
         </span>
         <span class="amt ${p.type}">${money(signed(p), true)}</span>
       </button>
@@ -822,7 +824,7 @@ function txCard(txs) {
 function txListInner(txs) {
   const q = S.search.trim().toLowerCase();
   let list = txs.filter(t => S.filter === 'all' || t.type === S.filter);
-  if (q) list = list.filter(t => `${t.note || ''} ${cat(t.category).name} ${t.amount} ${projectOf(t.projectId)?.name || ''}`.toLowerCase().includes(q));
+  if (q) list = list.filter(t => `${t.note || ''} ${t.details || ''} ${cat(t.category).name} ${t.amount} ${projectOf(t.projectId)?.name || ''}`.toLowerCase().includes(q));
   if (!list.length) {
     return txs.length
       ? '<div class="empty small">No matches.</div>'
@@ -844,7 +846,7 @@ function txListInner(txs) {
           ${catIcon(c, '', t.type)}
           <span class="row-text">
             <span class="row-title">${esc(t.note || c.name)}</span>
-            <span class="row-sub">${esc(c.name)}${t.recurringId ? ' <span class="tag">Fixed</span>' : ''}${t.goalId ? ' <span class="tag">Goal</span>' : ''}${t.debtId ? ' <span class="tag">Debt</span>' : ''}${partTag(t)}${projectTag(t)}</span>
+            <span class="row-sub">${esc(c.name)}${t.recurringId ? ' <span class="tag">Fixed</span>' : ''}${t.goalId ? ' <span class="tag">Goal</span>' : ''}${t.debtId ? ' <span class="tag">Debt</span>' : ''}${partTag(t)}${projectTag(t)}${detailsMark(t)}</span>
           </span>
           <span class="amt ${t.type}">${money(signed(t), true)}</span>
         </button></li>`;
@@ -1681,6 +1683,7 @@ function txForm(t, projectId = '') {
       ${t.recurringId ? '' : '<p class="hint part-hint" id="tx-part-hint" aria-live="polite" hidden></p>'}
       ${catPickField('Category', t.type, t.category, isNew)}
       ${projectField(t.type, t.projectId)}
+      <label class="field"><span class="label">Notes</span><textarea class="short" name="details" rows="2" maxlength="1000" placeholder="Anything to remember (optional)">${esc(t.details || '')}</textarea></label>
       ${!isNew && !t.paid && !t.recurringId
         ? `<button type="button" class="btn btn-block" data-action="move-next" data-id="${esc(t.id)}">${ic('next', 18)} Move to ${ymLabel(ymAdd(ymOf(t.date), 1))}</button>` : ''}
       <div class="sheet-actions">
@@ -2479,9 +2482,9 @@ const ACTIONS = {
   'export-json': () => download(`bbcash-backup-${todayISO()}.json`, JSON.stringify(S.data, null, 2), 'application/json'),
   'export-csv': () => {
     const q = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
-    const rows = [['Date', 'Type', 'Category', 'Description', 'Amount', 'Status', 'Fixed', 'Project']];
+    const rows = [['Date', 'Type', 'Category', 'Description', 'Amount', 'Status', 'Fixed', 'Project', 'Notes']];
     [...S.data.transactions].sort((a, b) => a.date.localeCompare(b.date)).forEach(t =>
-      rows.push([t.date, t.type, cat(t.category).name, t.note || '', t.type === 'income' ? t.amount : -t.amount, t.paid ? 'paid' : 'planned', t.recurringId ? 'yes' : '', projectOf(t.projectId)?.name || '']));
+      rows.push([t.date, t.type, cat(t.category).name, t.note || '', t.type === 'income' ? t.amount : -t.amount, t.paid ? 'paid' : 'planned', t.recurringId ? 'yes' : '', projectOf(t.projectId)?.name || '', t.details || '']));
     download(`bbcash-${todayISO()}.csv`, '﻿' + rows.map(r => r.map(q).join(',')).join('\r\n'), 'text/csv');
   },
   'change-password': passwordForm,
@@ -2501,7 +2504,7 @@ const FORMS = {
     const id = fd.get('id');
     const entry = {
       type: fd.get('type'), amount, category: fd.get('category'),
-      date: fd.get('date'), note: fd.get('note').trim(), paid: fd.get('paid') === 'on',
+      date: fd.get('date'), note: fd.get('note').trim(), details: fd.get('details').trim(), paid: fd.get('paid') === 'on',
       projectId: fd.get('type') === 'expense' ? fd.get('project') || null : null,
     };
     let part = entry.paid ? 0 : parseAmount(fd.get('part') || '');

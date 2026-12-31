@@ -818,6 +818,8 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .note-log li + li { border-top: 1px solid var(--border); }
 .note-log .amt { font-size: 14px; }
 textarea { resize: vertical; min-height: 96px; line-height: 1.45; }
+textarea.short { min-height: 68px; }
+.has-notes .ic { display: inline; vertical-align: -2px; }
 
 /* Red dot on the Notes button when a reminder is due */
 .has-dot { position: relative; }
