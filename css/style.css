@@ -939,10 +939,15 @@ input[type="color"] { padding: 4px; height: 46px; cursor: pointer; }
 
 .field-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 
-/* Entry form: date with the paid toggle beside it */
-.date-paid { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; align-items: end; }
+/* Entry form: a field with something small beside it (paid toggle, part payment) */
+.with-side { display: flex; gap: 12px; align-items: flex-end; }
+.with-side > .field:first-child { flex: 1; }
 .paid-toggle { align-items: center; }
 .paid-toggle .switch { height: 48px; }
+.part .btn { height: 48px; color: var(--muted); }
+.part .field { width: 132px; }
+.part-hint { margin-top: -8px; text-align: right; }
+.part-sum { margin-top: -8px; text-align: center; }
 
 .form { display: flex; flex-direction: column; gap: 16px; }
 

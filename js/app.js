@@ -52,6 +52,9 @@ function moneyBig(n) {
   return `${v < 0 ? '−' : ''}${int}${dec ? `<span class="dec">.${dec}</span>` : ''}<span class="cur">${esc(S.data.settings.currency)}</span>`;
 }
 
+/** "2,000" — decimals only when there are any, for tags and toasts. */
+const fmtShort = n => new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 }).format(n);
+
 const compact = n => new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 }).format(n);
 
 /** Accepts "1500", "1 500,50", "1,500.50", "1.500,50". */
@@ -245,6 +248,28 @@ const debtLeft = d => Math.max(0, round2(d.total - debtPaid(d)));
 const noteLeft = n => round2((Number(n.amount) || 0) + sum(n.log || [], l => l.amount));
 const noteHasMoney = n => Number(n.amount) > 0 || (n.log || []).length > 0;
 const notesDue = () => S.data.notes.filter(n => !n.done && n.remind && n.remind <= todayISO()).length;
+
+/**
+ * Paying in parts: each payment is its own paid entry, and the original entry stays planned with what is left.
+ * They share t.partOf (the original entry's id), so every total keeps working without knowing about parts.
+ */
+function payPart(d, t, amount) {
+  t.partOf = t.partOf || t.id;
+  d.transactions.push({ ...t, id: uid(), created: Date.now(), amount, date: todayISO(), paid: true });
+  t.amount = round2(t.amount - amount);
+}
+/** The still-unpaid entry a payment was split from, if there is one. */
+const partRest = (d, t) => (t.partOf && t.paid ? d.transactions.find(x => x.partOf === t.partOf && !x.paid) : null);
+/** {total, paid} over every part, or null for an ordinary entry. */
+function partInfo(t) {
+  const list = t.partOf ? S.data.transactions.filter(x => x.partOf === t.partOf) : [];
+  return list.length > 1 ? { total: sum(list, x => x.amount), paid: sum(list.filter(x => x.paid), x => x.amount) } : null;
+}
+function partTag(t) {
+  const p = partInfo(t);
+  if (!p) return '';
+  return ` <span class="tag">${t.paid ? `Part of ${fmtShort(p.total)}` : `${fmtShort(p.paid)} ${t.type === 'income' ? 'received' : 'paid'}`}</span>`;
+}
 
 /** A project is a label on chosen expenses (t.projectId), across any number of months. */
 const projectOf = id => S.data.projects.find(p => p.id === id);
@@ -699,7 +724,7 @@ function pendingRow(p) {
         ${catIcon(c, '', p.type)}
         <span class="row-text">
           <span class="row-title">${esc(p.note || c.name)}</span>
-          <span class="row-sub">${when}${p.custom ? ' <span class="tag">Changed</span>' : ''}${projectTag(p)}</span>
+          <span class="row-sub">${when}${p.custom ? ' <span class="tag">Changed</span>' : ''}${partTag(p)}${projectTag(p)}</span>
         </span>
         <span class="amt ${p.type}">${money(signed(p), true)}</span>
       </button>
@@ -819,7 +844,7 @@ function txListInner(txs) {
           ${catIcon(c, '', t.type)}
           <span class="row-text">
             <span class="row-title">${esc(t.note || c.name)}</span>
-            <span class="row-sub">${esc(c.name)}${t.recurringId ? ' <span class="tag">Fixed</span>' : ''}${t.goalId ? ' <span class="tag">Goal</span>' : ''}${t.debtId ? ' <span class="tag">Debt</span>' : ''}${projectTag(t)}</span>
+            <span class="row-sub">${esc(c.name)}${t.recurringId ? ' <span class="tag">Fixed</span>' : ''}${t.goalId ? ' <span class="tag">Goal</span>' : ''}${t.debtId ? ' <span class="tag">Debt</span>' : ''}${partTag(t)}${projectTag(t)}</span>
           </span>
           <span class="amt ${t.type}">${money(signed(t), true)}</span>
         </button></li>`;
@@ -1579,12 +1604,39 @@ const amountField = (type, value, focus = true) => `
 /** Default date for a new entry: today if viewing this month, else the 1st of the viewed month. */
 const defaultDate = () => (S.month === ymNow() ? todayISO() : `${S.month}-01`);
 
-const datePaidFields = t => `
-      <div class="date-paid">
-        <label class="field"><span class="label" id="tx-date-label">${t.paid ? 'Date' : 'Planned date'}</span><input type="date" name="date" value="${esc(t.date)}" required></label>
+const dateField = t => `
+        <label class="field"><span class="label" id="tx-date-label">${t.paid ? 'Date' : 'Planned date'}</span><input type="date" name="date" value="${esc(t.date)}" required></label>`;
+const paidToggle = t => `
         <label class="field paid-toggle"><span class="label" id="tx-paid-label">${t.type === 'income' ? 'Received' : 'Paid'}</span>
-          <span class="switch"><input type="checkbox" name="paid" ${t.paid ? 'checked' : ''}><span class="track"></span></span></label>
+          <span class="switch"><input type="checkbox" name="paid" ${t.paid ? 'checked' : ''}><span class="track"></span></span></label>`;
+const datePaidFields = t => `
+      <div class="with-side">${dateField(t)}${paidToggle(t)}
       </div>`;
+
+/** Optional part payment: a quiet button that turns into an amount box. Not for fixed payments, which are linked to their month. */
+const partField = t => (t.recurringId ? '' : `
+        <div class="part" id="tx-part" ${t.paid ? 'hidden' : ''}>
+          <button type="button" class="btn" data-action="part-open">Pay in parts</button>
+          <label class="field" hidden><span class="label" id="tx-part-label">${t.type === 'income' ? 'Received now' : 'Paying now'}</span><input name="part" inputmode="decimal" placeholder="0" autocomplete="off"></label>
+        </div>`);
+
+function updatePartHint() {
+  const hint = $('#tx-part-hint');
+  if (!hint) return;
+  const form = hint.closest('form');
+  const total = parseAmount(form.elements.amount.value) || 0;
+  const part = parseAmount(form.elements.part.value) || 0;
+  hint.hidden = !(part > 0 && total > 0);
+  hint.textContent = part > total ? 'That is more than the full amount'
+    : part === total ? 'That is the full amount' : `${money(total - part)} stays planned`;
+}
+
+function partSummary(t) {
+  const p = partInfo(t);
+  if (!p) return '';
+  const done = t.type === 'income' ? 'received' : 'paid';
+  return `<p class="hint part-sum">${t.paid ? `Part of ${money(p.total)}` : 'Amount still left'} · ${money(p.paid)} of ${money(p.total)} ${done}</p>`;
+}
 
 const catPickField = (label, type, selected, hideFixed) => `
       <div class="field"><span class="label">${label}</span>
@@ -1620,8 +1672,13 @@ function txForm(t, projectId = '') {
       <input type="hidden" name="id" value="${esc(t.id || '')}">
       ${typeSeg(t.type)}
       ${amountField(t.type, t.amount, isNew)}
-      <label class="field"><span class="label">Description</span><input name="note" value="${esc(t.note || '')}" placeholder="What is it for? (optional)" maxlength="80" autocomplete="off" enterkeyhint="done"></label>
-      ${datePaidFields(t)}
+      ${partSummary(t)}
+      <div class="with-side">
+        <label class="field"><span class="label">Description</span><input name="note" value="${esc(t.note || '')}" placeholder="What is it for? (optional)" maxlength="80" autocomplete="off" enterkeyhint="done"></label>${paidToggle(t)}
+      </div>
+      <div class="with-side">${dateField(t)}${partField(t)}
+      </div>
+      ${t.recurringId ? '' : '<p class="hint part-hint" id="tx-part-hint" aria-live="polite" hidden></p>'}
       ${catPickField('Category', t.type, t.category, isNew)}
       ${projectField(t.type, t.projectId)}
       ${!isNew && !t.paid && !t.recurringId
@@ -2214,7 +2271,21 @@ const ACTIONS = {
   'edit-tx': el => txForm(S.data.transactions.find(t => t.id === el.dataset.id)),
   'delete-tx': el => {
     closeSheet();
-    mutate(d => { d.transactions = d.transactions.filter(t => t.id !== el.dataset.id); }, 'Entry deleted');
+    const isPart = !!partRest(S.data, S.data.transactions.find(t => t.id === el.dataset.id));
+    mutate(d => {
+      // Deleting one part payment puts its amount back on what is still to pay.
+      const gone = d.transactions.find(t => t.id === el.dataset.id);
+      const rest = partRest(d, gone);
+      if (rest) rest.amount = round2(rest.amount + gone.amount);
+      d.transactions = d.transactions.filter(t => t !== gone);
+    }, isPart ? 'Deleted · amount is planned again' : 'Entry deleted');
+  },
+  'part-open': el => {
+    const box = el.nextElementSibling;
+    el.hidden = true;
+    box.hidden = false;
+    $('input', box).focus({ preventScroll: true });
+    box.scrollIntoView({ block: 'nearest' });
   },
   quickpay: el => {
     const p = findPending(el.dataset.id);
@@ -2433,12 +2504,29 @@ const FORMS = {
       date: fd.get('date'), note: fd.get('note').trim(), paid: fd.get('paid') === 'on',
       projectId: fd.get('type') === 'expense' ? fd.get('project') || null : null,
     };
+    let part = entry.paid ? 0 : parseAmount(fd.get('part') || '');
+    if (Number.isNaN(part) || part > amount) return invalid(form, 'part');
+    if (part === amount) { part = 0; entry.paid = true; entry.date = todayISO(); } // all of it: simply paid
     closeSheet();
-    if (id) {
-      mutate(d => Object.assign(d.transactions.find(t => t.id === id), entry), 'Entry updated');
-    } else {
-      mutate(d => d.transactions.push({ id: uid(), created: Date.now(), recurringId: null, ...entry }), `${entry.type === 'income' ? 'Income' : 'Expense'} added`);
-    }
+    const done = entry.type === 'income' ? 'received' : 'paid';
+    const message = part ? `${fmtShort(part)} ${done} · ${fmtShort(round2(amount - part))} left`
+      : id ? 'Entry updated' : `${entry.type === 'income' ? 'Income' : 'Expense'} added`;
+    mutate(d => {
+      let t = d.transactions.find(x => x.id === id);
+      if (t) {
+        // Correcting a part payment changes what is left, not the full amount.
+        const rest = partRest(d, t);
+        if (rest) {
+          rest.amount = round2(rest.amount + t.amount - amount);
+          if (rest.amount <= 0) d.transactions = d.transactions.filter(x => x !== rest);
+        }
+        Object.assign(t, entry);
+      } else {
+        t = { id: uid(), created: Date.now(), recurringId: null, ...entry };
+        d.transactions.push(t);
+      }
+      if (part) payPart(d, t, part);
+    }, message);
     if (ymOf(entry.date) !== S.month) { S.month = ymOf(entry.date); render(); }
   },
 
@@ -2855,6 +2943,10 @@ document.addEventListener('change', e => {
   const el = e.target;
   if (el.name === 'category' && el.closest('#cat-pick')) syncCatPick(true);
   if (el.name === 'paid' && $('#tx-date-label')) $('#tx-date-label').textContent = el.checked ? 'Date' : 'Planned date';
+  if (el.name === 'paid' && $('#tx-part')) {
+    $('#tx-part').hidden = el.checked;
+    if (el.checked) { el.form.elements.part.value = ''; updatePartHint(); }
+  }
   // Switching expense/income inside a form swaps the category list and labels.
   if (el.name === 'type' && el.type === 'radio') {
     const form = el.form;
@@ -2870,6 +2962,8 @@ document.addEventListener('change', e => {
     $('.amount-field', form)?.classList.add(el.value);
     const paidLabel = $('#tx-paid-label', form);
     if (paidLabel) paidLabel.textContent = el.value === 'income' ? 'Received' : 'Paid';
+    const partLabel = $('#tx-part-label', form);
+    if (partLabel) partLabel.textContent = el.value === 'income' ? 'Received now' : 'Paying now';
   }
   if (el.name === 'dir' && el.type === 'radio') {
     $('.amount-field', el.form)?.classList.remove('expense', 'income');
@@ -2910,6 +3004,7 @@ document.addEventListener('input', e => {
   if (e.target.name === 'amount' && e.target.closest('.amount-field')) {
     e.target.style.width = amountWidth(e.target.value);
   }
+  if (e.target.name === 'amount' || e.target.name === 'part') updatePartHint();
   if (e.target.closest('.list-row')) updateListTotal();
   if (e.target.id === 'tx-search') {
     S.search = e.target.value;
