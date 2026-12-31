@@ -573,7 +573,7 @@ function mutate(fn, message) {
 const VIEWS = {
   month: { label: 'Month', title: 'Cashflow', icon: 'calendar' },
   fixed: { label: 'Fixed', title: 'Fixed payments', icon: 'repeat' },
-  goals: { label: 'Goals', title: 'Goals & debts', icon: 'target' },
+  goals: { label: 'Debts & goals', title: 'Debts & goals', icon: 'target' },
   notes: { label: 'Notes', title: 'Notes', icon: 'note' },
   stats: { label: 'Insights', title: 'Insights', icon: 'chart' },
   settings: { label: 'Settings', title: 'Settings', icon: 'settings' },
@@ -1018,7 +1018,7 @@ function goalRow(g) {
     </div>`;
 }
 
-/* ---------- Projects (top of the Goals tab) ---------- */
+/* ---------- Projects (a section of the Debts & goals tab) ---------- */
 
 const PROJECT_ICON = '🏗️';
 
@@ -1140,57 +1140,96 @@ function projectForm(p) {
     </form>`);
 }
 
-function viewGoals() {
-  const { goals, debts } = S.data;
-  const owe = debts.filter(d => d.type !== 'lent');
-  const lent = debts.filter(d => d.type === 'lent');
-  const noPrice = goals.filter(g => !(Number(g.target) > 0)).length;
+const PLAN_KEY = 'bbcash.plan';
+const PLANS = ['owe', 'lent', 'goals', 'projects'];
 
-  const goalRows = [...goals]
+/** Which list the Debts & goals tab shows. Remembered on this device. */
+function planSection() {
+  if (!S.plan) {
+    try { S.plan = localStorage.getItem(PLAN_KEY); } catch (e) { /* blocked */ }
+    if (!PLANS.includes(S.plan)) S.plan = 'owe';
+  }
+  return S.plan;
+}
+
+function setPlanSection(k) {
+  S.plan = k;
+  try { localStorage.setItem(PLAN_KEY, k); } catch (e) { /* ignore */ }
+}
+
+function debtRow(d) {
+  const lent = d.type === 'lent';
+  let sub = d.note ? esc(d.note) : '';
+  if (d.due && debtLeft(d) > 0) sub += `${sub ? ' · ' : ''}${d.due < ymNow() ? '<span class="tag red">Overdue</span> ' : ''}Due ${ymLabel(d.due)}`;
+  return progressRow({
+    id: d.id, icon: lent ? '🤝' : '💳', color: lent ? '#10b981' : '#f97316', name: d.name,
+    done: debtPaid(d), total: d.total, left: debtLeft(d), sub,
+    editAction: 'edit-debt', addAction: 'debt-pay', addLabel: lent ? 'Received' : 'Pay', doneLabel: '✓ Settled',
+  });
+}
+
+/** One direction of debt: open ones first, settled ones folded away. */
+function debtsCard(type) {
+  const lent = type === 'lent';
+  const all = S.data.debts.filter(d => (d.type === 'lent') === lent);
+  const open = all.filter(d => debtLeft(d) > 0)
+    .sort((a, b) => (a.due || '9999').localeCompare(b.due || '9999') || debtLeft(b) - debtLeft(a));
+  const settled = all.filter(d => debtLeft(d) <= 0);
+  const text = settled.length ? 'All settled.'
+    : lent ? 'Nobody owes you. Add money you lent and record it as it comes back.'
+    : 'No debts. Add money you owe to people and pay it off bit by bit.';
+  return `
+    <section class="card">
+      <header class="card-head"><h2>${lent ? 'Owed to me' : 'I owe'}</h2><button class="btn btn-sm" data-action="new-debt" data-type="${type}">${ic('plus', 16)} Add</button></header>
+      ${open.length ? open.map(debtRow).join('') : `<div class="empty small">${deco(`<div class="big">${lent ? '🤝' : '💳'}</div>`)}${text}</div>`}
+    </section>
+    ${settled.length ? `<section class="card">
+      <details class="archived">
+        <summary><h2>Settled</h2><span class="pill">${settled.length}</span></summary>
+        ${settled.map(debtRow).join('')}
+      </details>
+    </section>` : ''}
+    <p class="hint">${lent ? 'Recording money received' : 'Recording a payment'} also adds an entry to that month's cashflow. Delete that entry to undo it.</p>`;
+}
+
+function goalsCard() {
+  const rows = [...S.data.goals]
     .sort((a, b) => (a.deadline || '9999').localeCompare(b.deadline || '9999') || (a.created || 0) - (b.created || 0))
     .map(goalRow).join('');
+  return `
+    <section class="card">
+      <header class="card-head"><h2>Goals</h2><button class="btn btn-sm" data-action="new-goal">${ic('plus', 16)} Add</button></header>
+      ${rows || `<div class="empty small">${deco('<div class="big">🎯</div>')}Things you want or need to buy — a MacBook, new tyres, a sofa. Add them even without a price, then move them to the month you buy them.</div>`}
+    </section>
+    <p class="hint">Moving a goal to this month adds it as a planned expense, ready to tick off when you buy it.</p>`;
+}
 
-  const debtRows = list => list
-    .sort((a, b) => (debtLeft(a) === 0) - (debtLeft(b) === 0) || debtLeft(b) - debtLeft(a))
-    .map(d => {
-      let sub = d.note ? esc(d.note) : '';
-      if (d.due && debtLeft(d) > 0) sub += `${sub ? ' · ' : ''}${d.due < ymNow() ? '<span class="tag red">Overdue</span> ' : ''}Due ${ymLabel(d.due)}`;
-      return progressRow({
-        id: d.id, icon: d.type === 'lent' ? '🤝' : '💳', color: d.type === 'lent' ? '#10b981' : '#f97316', name: d.name,
-        done: debtPaid(d), total: d.total, left: debtLeft(d), sub,
-        editAction: 'edit-debt', addAction: 'debt-pay', addLabel: d.type === 'lent' ? 'Received' : 'Pay', doneLabel: '✓ Settled',
-      });
-    }).join('');
-
-  const empty = (emoji, text, action, label) => `<div class="empty small">${deco(`<div class="big">${emoji}</div>`)}${text}<br><button class="link" data-action="${action}">${label}</button></div>`;
+/** Four tiles double as totals and as the switch between lists, so only one list shows at a time. */
+function viewGoals() {
+  const { goals, debts } = S.data;
+  const section = planSection();
+  const count = (n, word) => `${n} ${word}`;
+  const debtTile = type => {
+    const open = debts.filter(d => (d.type === 'lent') === (type === 'lent') && debtLeft(d) > 0);
+    const late = open.filter(d => d.due && d.due < ymNow()).length;
+    return [sum(open, debtLeft), late ? `<em>${count(late, 'overdue')}</em>` : count(open.length, 'open')];
+  };
+  const noPrice = goals.filter(g => !(Number(g.target) > 0)).length;
+  const projects = openProjects();
+  const tile = (k, label, [total, sub]) => `
+    <button class="sum plan-tile ${k}" data-action="plan" data-plan="${k}" aria-pressed="${k === section}">
+      <small>${label}</small><b>${money(total)}</b><span>${sub}</span>
+    </button>`;
 
   return `
     <div class="stack">
-      ${projectsCard()}
-      <div class="sum-grid">
-        <div class="sum out"><small>You owe</small><b>${money(sum(owe, debtLeft))}</b></div>
-        <div class="sum in"><small>Owed to you</small><b>${money(sum(lent, debtLeft))}</b></div>
-        <div class="sum accent"><small>Goals${noPrice ? ` · ${noPrice} without price` : ''}</small><b>${money(sum(goals, g => Number(g.target) || 0))}</b></div>
+      <div class="plan-tiles" role="group" aria-label="Choose a list">
+        ${tile('owe', 'I owe', debtTile('owe'))}
+        ${tile('lent', 'Owed to me', debtTile('lent'))}
+        ${tile('goals', 'Goals', [sum(goals, g => Number(g.target) || 0), count(goals.length, 'to buy') + (noPrice ? ` · ${noPrice} no price` : '')])}
+        ${tile('projects', 'Projects', [sum(projects, p => projectTotals(p.id).spent), `spent · ${count(projects.length, 'open')}`])}
       </div>
-      <div class="btn-row">
-        <button class="btn btn-primary" data-action="new-goal">${ic('plus', 18)} New goal</button>
-        <button class="btn" data-action="new-debt">${ic('plus', 18)} New debt</button>
-      </div>
-      <div class="grid-2">
-        <section class="card">
-          <header class="card-head"><h2>Goals</h2><span class="pill">${goals.length}</span></header>
-          ${goals.length ? goalRows : empty('🎯', 'Things you want or need to buy — a MacBook, new tyres, a sofa. Add them even without a price, then move them to the month you buy them.', 'new-goal', '+ Add a goal')}
-        </section>
-        <div class="stack">
-          <section class="card">
-            <header class="card-head"><h2>I owe</h2><span class="pill">${owe.length}</span></header>
-            ${owe.length ? debtRows(owe) : empty('💳', 'No debts. Add money you owe to people and pay it off bit by bit.', 'new-debt', '+ Add a debt')}
-          </section>
-          ${lent.length ? `<section class="card"><header class="card-head"><h2>Owed to me</h2><span class="pill">${lent.length}</span></header>${debtRows(lent)}</section>` : ''}
-        </div>
-      </div>
-      ${archivedProjectsCard()}
-      <p class="hint">Moving a goal to this month adds it as a planned expense, ready to tick off when you buy it. Recording a debt payment also adds an entry to that month's cashflow, so your balance stays accurate. Delete that entry to undo it.</p>
+      ${section === 'goals' ? goalsCard() : section === 'projects' ? projectsCard() + archivedProjectsCard() : debtsCard(section)}
     </div>`;
 }
 
@@ -1943,9 +1982,9 @@ function goalForm(g) {
     </form>`);
 }
 
-function debtForm(d) {
+function debtForm(d, type = 'owe') {
   const isNew = !d;
-  d = d || { type: 'owe', name: '', total: '', initial: 0, due: '', note: '' };
+  d = d || { type, name: '', total: '', initial: 0, due: '', note: '' };
   openSheet(isNew ? 'New debt' : 'Edit debt', `
     <form class="form" data-form="debt">
       <input type="hidden" name="id" value="${esc(d.id || '')}">
@@ -2424,7 +2463,12 @@ const ACTIONS = {
     closeSheet();
     mutate(d => { d.goals = d.goals.filter(x => x.id !== g.id); }, 'Goal deleted');
   },
-  'new-debt': () => debtForm(),
+  'new-debt': el => debtForm(null, el.dataset.type),
+  plan: el => {
+    setPlanSection(el.dataset.plan);
+    render();
+    $(`[data-plan="${S.plan}"]`).focus({ preventScroll: true });
+  },
   'edit-debt': el => debtForm(S.data.debts.find(x => x.id === el.dataset.id)),
   'debt-pay': el => debtPayForm(S.data.debts.find(x => x.id === el.dataset.id)),
   'delete-debt': el => {
@@ -2625,6 +2669,7 @@ const FORMS = {
       type: fd.get('dtype'), name: fd.get('name').trim(), total,
       initial: parseAmount(fd.get('initial')) || 0, due: fd.get('due') || null, note: fd.get('note').trim(),
     };
+    setPlanSection(debt.type); // show the list it landed in
     closeSheet();
     if (id) mutate(d => Object.assign(d.debts.find(x => x.id === id), debt), 'Debt saved');
     else mutate(d => d.debts.push({ id: uid(), created: Date.now(), ...debt }), 'Debt added');
