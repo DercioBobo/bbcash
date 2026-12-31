@@ -125,6 +125,7 @@ const S = {
   charts: [],
   sel: null,     // Set of entry ids picked on the Month screen to add up; null = not selecting
   selKey: '',
+  ahead: false,  // "Pay ahead" list open on the Month screen
   calc: '',      // calculator expression, kept between openings
   calcPrev: '',  // the expression just solved with "="
 };
@@ -217,6 +218,13 @@ function totalsByMonth() {
   return map;
 }
 
+/**
+ * Money counts in the month it really moved (t.date). A payment made in another month than the one it is for
+ * also has t.forYm, so the bill shows as paid there without counting twice.
+ */
+const billYm = t => t.forYm || ymOf(t.date);
+const monthName = ym => MONTHS[Number(ym.slice(5)) - 1];
+
 const recurringActive = (r, ym) => r.start <= ym && (!r.end || r.end >= ym) && !(r.skips || []).includes(ym);
 // A fixed payment has a default amount and planned day; single months can change either
 // (r.overrides['YYYY-MM'] = amount, r.days['YYYY-MM'] = day).
@@ -229,7 +237,7 @@ const plannedDate = (r, ym) => `${ym}-${pad(Math.min(dayFor(r, ym), daysIn(ym)))
 
 /** Fixed payments not yet paid this month (virtual) + unpaid one-off transactions. */
 function pendingFor(ym) {
-  const linked = new Set(S.data.transactions.filter(t => t.recurringId && ymOf(t.date) === ym).map(t => t.recurringId));
+  const linked = new Set(S.data.transactions.filter(t => t.recurringId && billYm(t) === ym).map(t => t.recurringId));
   const items = [];
   for (const r of S.data.recurring) {
     if (recurringActive(r, ym) && !linked.has(r.id)) {
@@ -255,7 +263,8 @@ const notesDue = () => S.data.notes.filter(n => !n.done && n.remind && n.remind 
  */
 function payPart(d, t, amount) {
   t.partOf = t.partOf || t.id;
-  d.transactions.push({ ...t, id: uid(), created: Date.now(), amount, date: todayISO(), paid: true });
+  const ahead = ymOf(t.date) > ymNow() ? { forYm: ymOf(t.date) } : {};
+  d.transactions.push({ ...t, id: uid(), created: Date.now(), amount, date: todayISO(), paid: true, ...ahead });
   t.amount = round2(t.amount - amount);
 }
 /** The still-unpaid entry a payment was split from, if there is one. */
@@ -267,6 +276,8 @@ function partInfo(t) {
 }
 /** Small icon on entries with notes (t.details; t.note is the description). */
 const detailsMark = t => (t.details ? ` <span class="has-notes" role="img" aria-label="Has notes">${ic('note', 13)}</span>` : '');
+/** On an entry paid in a different month than the one it is for. */
+const forTag = t => (t.forYm && t.forYm !== ymOf(t.date) ? ` <span class="tag">For ${ymShort(t.forYm)}</span>` : '');
 function partTag(t) {
   const p = partInfo(t);
   if (!p) return '';
@@ -284,7 +295,7 @@ function projectTotals(id) {
 }
 
 /**
- * One month's plan, nothing carried over from earlier months:
+ * One month on its own; what earlier months left over is added separately, see carryIn():
  * income = received + still expected; left = income − spent − still to pay.
  */
 function summary(ym) {
@@ -301,6 +312,41 @@ function summary(ym) {
     received: round2(received), spent: round2(spent), pIn: round2(pIn), pOut: round2(pOut), income,
     left: round2(income - spent - pOut), toPayCount: pending.filter(p => p.type === 'expense').length, pending,
   };
+}
+
+/* ---------- money carried from month to month ---------- */
+// settings.carry = { ym, start }: carrying begins in month ym, which opened with `start`. Earlier months are untouched.
+
+const paidNet = keep => sum(S.data.transactions.filter(t => t.paid && keep(ymOf(t.date))), signed);
+
+/** Money you should have right now, or null when carrying over is off. */
+function inHand() {
+  const c = S.data.settings.carry;
+  return c ? round2(c.start + paidNet(ym => ym >= c.ym)) : null;
+}
+
+/** What a month opens with. Future months also count what is still planned from this month on. */
+function carryIn(ym) {
+  const c = S.data.settings.carry;
+  if (!c || ym < c.ym) return null;
+  let total = c.start + paidNet(k => k >= c.ym && k < ym);
+  for (let m = c.ym > ymNow() ? c.ym : ymNow(); m < ym; m = ymAdd(m, 1)) total += sum(pendingFor(m), signed);
+  return round2(total);
+}
+
+/** What stays after the payments planned before the next income: { left, name, date }, or null. */
+function untilIncome(ym) {
+  const now = ymNow();
+  if (ym < now) return null;
+  let left = ym === now ? inHand() : carryIn(ym);
+  if (left == null) return null;
+  for (const m of [ym, ymAdd(ym, 1)]) {
+    const pending = pendingFor(m);
+    const next = pending.find(p => p.type === 'income' && p.date >= todayISO());
+    left -= sum(pending.filter(p => p.type === 'expense' && (!next || p.date < next.date)), p => p.amount);
+    if (next) return { left: round2(left), name: next.note || cat(next.category).name, date: next.date };
+  }
+  return null;
 }
 
 /* ======================================================================
@@ -665,6 +711,8 @@ function viewMonth() {
       <div class="col">
         ${heroCard(s)}
         ${pendingCard(s)}
+        ${paidElsewhereCard()}
+        ${payAheadCard()}
       </div>
       <div class="col">
         ${txCard(txs)}
@@ -688,9 +736,20 @@ function overdueBanner() {
 function heroCard(s) {
   const n = s.toPayCount;
   // Bar = the month's income split into spent / still to pay / left (or the total cost if that's bigger).
-  const scale = Math.max(s.income, s.spent + s.pOut) || 1;
+  const opening = carryIn(S.month);
+  const carried = opening != null;
+  const left = round2(s.left + (opening || 0));
+  const scale = Math.max(s.income + (opening || 0), s.spent + s.pOut) || 1;
   const w = v => `${Math.max(0, (v / scale) * 100)}%`;
-  const short = s.left < 0;
+  const short = left < 0;
+  const isNow = S.month === ymNow();
+  const until = untilIncome(S.month);
+  const from = carried && (S.data.settings.carry.ym === S.month ? `Start of ${monthName(S.month)}`
+    : `${S.month > ymNow() ? 'Expected' : 'Brought'} from ${monthName(ymAdd(S.month, -1))}`);
+  const carryLines = `
+      ${carried && isNow ? `<button class="hero-line" data-action="carry"><span>In hand now ${ic('edit', 13)}</span><b>${money(inHand())}</b></button>` : ''}
+      ${until ? `<div class="hero-line ${until.left < 0 ? 'short' : ''}"><span>${until.left < 0 ? 'Short before' : 'Left until'} ${esc(until.name)} · ${dateShort(until.date)}</span><b>${money(Math.abs(until.left))}</b></div>` : ''}
+      ${!S.data.settings.carry && isNow ? `<button class="hero-line" data-action="carry"><span>Carry what’s left into ${monthName(ymAdd(S.month, 1))}</span>${ic('right', 16)}</button>` : ''}`;
   return `
     <section class="card hero o1">
       <div class="hero-top">
@@ -698,31 +757,35 @@ function heroCard(s) {
         <span class="hero-open">${n ? `${n} payment${n > 1 ? 's' : ''} · ${ymLabel(S.month)}` : ymLabel(S.month)}</span>
       </div>
       <div class="hero-amount">${moneyBig(s.pOut)}</div>
-      <div class="hero-proj">${n ? `${short ? 'Income doesn’t cover it all' : `After paying everything you keep <b>${money(s.left)}</b>`}` : 'Everything planned is paid ✓'}</div>
-      <div class="hero-bar split" role="img" aria-label="Spent ${money(s.spent)}, still to pay ${money(s.pOut)}, ${short ? 'short' : 'left'} ${money(Math.abs(s.left))}">
+      <div class="hero-proj">${n ? `${short ? (carried ? 'Your money doesn’t cover it all' : 'Income doesn’t cover it all') : `After paying everything you keep <b>${money(left)}</b>`}` : 'Everything planned is paid ✓'}</div>
+      <div class="hero-bar split" role="img" aria-label="Spent ${money(s.spent)}, still to pay ${money(s.pOut)}, ${short ? 'short' : 'left'} ${money(Math.abs(left))}">
         <span class="spent" style="width:${w(s.spent)}"></span><span class="topay" style="width:${w(s.pOut)}"></span>
       </div>
       <div class="hero-legend">
         <div><small><i class="spent"></i>Spent</small><b>${money(s.spent)}</b></div>
         <div><small><i class="topay"></i>To pay</small><b>${money(s.pOut)}</b></div>
-        <div class="${short ? 'short' : ''}"><small><i class="left"></i>${short ? 'Short' : 'Left'}</small><b>${money(Math.abs(s.left))}</b></div>
+        <div class="${short ? 'short' : ''}"><small><i class="left"></i>${short ? 'Short' : 'Left'}</small><b>${money(Math.abs(left))}</b></div>
       </div>
-      <div class="hero-foot">Income this month <b>${money(s.income)}</b>${s.pIn ? ` · ${money(s.pIn)} still to come` : ''}</div>
+      <div class="hero-foot">
+        ${carried ? `<div class="hero-line"><span>${from}</span><b>${money(opening)}</b></div>` : ''}
+        <div class="hero-line"><span>Income this month${s.pIn ? ` · ${money(s.pIn)} still to come` : ''}</span><b>${money(s.income)}</b></div>${carryLines}
+      </div>
     </section>`;
 }
 
 const isFixed = p => !!(p.virtual || p.recurringId);
 
-function pendingRow(p) {
+function pendingRow(p, ahead = false) {
+  const ym = p.ym || ymOf(p.date);
   const today = todayISO();
   const c = cat(p.category);
   const when = p.date === today ? '<span class="tag green">Planned today</span>' : `Planned ${dateShort(p.date)}`;
-  const move = isFixed(p) ? '' :
+  const move = ahead || isFixed(p) ? '' :
     `<button class="icon-btn move" data-action="move-next" data-id="${p.id}" title="Move to ${ymLabel(ymAdd(ymOf(p.date), 1))}" aria-label="Move ${esc(p.note || c.name)} to next month">${ic('next', 17)}</button>`;
   return `
-    <li class="row pend${selClass(p.id)}" data-sel="${esc(p.id)}">
-      <button class="check ${p.type}" data-action="quickpay" data-id="${p.id}" aria-label="Mark ${esc(p.note || c.name)} as ${p.type === 'income' ? 'received' : 'paid'}">${ic('check', 15)}</button>
-      <button class="row-btn" data-action="open-pending" data-id="${p.id}">
+    <li class="row pend${ahead ? '' : `${selClass(p.id)}" data-sel="${esc(p.id)}`}">
+      <button class="check ${p.type}" data-action="quickpay" data-id="${p.id}" data-ym="${ym}" aria-label="Mark ${esc(p.note || c.name)} as ${p.type === 'income' ? 'received' : 'paid'}">${ic('check', 15)}</button>
+      <button class="row-btn" data-action="open-pending" data-id="${p.id}" data-ym="${ym}">
         ${catIcon(c, '', p.type)}
         <span class="row-text">
           <span class="row-title">${esc(p.note || c.name)}</span>
@@ -754,7 +817,7 @@ function pendingCard(s) {
           <span class="pgroup-title">${g.title} <span class="pgroup-count">${g.items.length}</span></span>
           <span class="pgroup-total num">${g.key === 'income' ? '+' : '−'}${fmtNumber(total)}</span>
         </div>
-        <ul class="list">${g.items.map(pendingRow).join('')}</ul>
+        <ul class="list">${g.items.map(p => pendingRow(p)).join('')}</ul>
         ${bulk ? `<div class="pgroup-foot">${bulk}</div>` : ''}
       </div>`;
   }).join('');
@@ -766,6 +829,40 @@ function pendingCard(s) {
     <section class="card o2">
       <header class="card-head"><h2>Upcoming &amp; unpaid</h2><span class="head-end">${selBtn()}<span class="pill ${s.pending.some(p => p.date < today) ? 'warn' : ''}">${s.pending.length}</span></span></header>
       ${content}
+    </section>`;
+}
+
+/** Next month's expenses, to pay early while the money is there. Only on the current month. */
+function payAheadCard() {
+  if (S.month !== ymNow()) return '';
+  const next = ymAdd(S.month, 1);
+  const items = pendingFor(next).filter(p => p.type === 'expense');
+  if (!items.length) return '';
+  return `
+    <section class="card o3">
+      <details class="archived" ${S.ahead ? 'open' : ''}>
+        <summary data-action="ahead-toggle"><h2>Pay ahead for ${monthName(next)}</h2><span class="pill">${items.length}</span></summary>
+        <p class="hint">Tick what you pay now. The money leaves ${monthName(S.month)}, and ${monthName(next)} shows it as paid.</p>
+        <ul class="list">${items.map(p => pendingRow(p, true)).join('')}</ul>
+      </details>
+    </section>`;
+}
+
+/** Bills of this month whose money moved in another month: shown as done, not counted here. */
+function paidElsewhereCard() {
+  const items = S.data.transactions.filter(t => t.paid && t.forYm === S.month && ymOf(t.date) !== S.month);
+  if (!items.length) return '';
+  return `
+    <section class="card o3">
+      <header class="card-head"><div><h2>Settled in another month</h2><span class="sub">Not counted again in ${monthName(S.month)}</span></div><span class="pill">${items.length}</span></header>
+      <ul class="list">${items.map(t => {
+        const c = cat(t.category);
+        return `<li><button class="row-btn" data-action="edit-tx" data-id="${esc(t.id)}">
+          ${catIcon(c, '', t.type)}
+          <span class="row-text"><span class="row-title">${esc(t.note || c.name)}</span><span class="row-sub"><span class="tag green">${t.type === 'income' ? 'Received' : 'Paid'} ${dateShort(t.date)}</span></span></span>
+          <span class="amt zero">${money(t.amount)}</span>
+        </button></li>`;
+      }).join('')}</ul>
     </section>`;
 }
 
@@ -846,7 +943,7 @@ function txListInner(txs) {
           ${catIcon(c, '', t.type)}
           <span class="row-text">
             <span class="row-title">${esc(t.note || c.name)}</span>
-            <span class="row-sub">${esc(c.name)}${t.recurringId ? ' <span class="tag">Fixed</span>' : ''}${t.goalId ? ' <span class="tag">Goal</span>' : ''}${t.debtId ? ' <span class="tag">Debt</span>' : ''}${partTag(t)}${projectTag(t)}${detailsMark(t)}</span>
+            <span class="row-sub">${esc(c.name)}${t.recurringId ? ' <span class="tag">Fixed</span>' : ''}${t.goalId ? ' <span class="tag">Goal</span>' : ''}${t.debtId ? ' <span class="tag">Debt</span>' : ''}${forTag(t)}${partTag(t)}${projectTag(t)}${detailsMark(t)}</span>
           </span>
           <span class="amt ${t.type}">${money(signed(t), true)}</span>
         </button></li>`;
@@ -932,7 +1029,7 @@ function viewFixed() {
   const live = S.data.recurring.filter(r => !r.end || r.end >= now);
   const inc = sum(live.filter(r => r.type === 'income' && r.start <= now), r => r.amount);
   const exp = sum(live.filter(r => r.type === 'expense' && r.start <= now), r => r.amount);
-  const paidIds = new Set(S.data.transactions.filter(t => t.recurringId && ymOf(t.date) === now).map(t => t.recurringId));
+  const paidIds = new Set(S.data.transactions.filter(t => t.recurringId && billYm(t) === now).map(t => t.recurringId));
 
   const section = (type, title) => {
     const list = S.data.recurring.filter(r => r.type === type).sort((a, b) => a.day - b.day || a.name.localeCompare(b.name));
@@ -1822,6 +1919,7 @@ function listEnter(input) {
 function payForm(p) {
   const r = S.data.recurring.find(x => x.id === p.rid);
   const verb = p.type === 'income' ? 'received' : 'paid';
+  const ahead = p.ym > ymNow();
   openSheet(p.note, `
     <form class="form" data-form="pay">
       <input type="hidden" name="rid" value="${esc(p.rid)}">
@@ -1831,11 +1929,11 @@ function payForm(p) {
       <p class="hint" style="text-align:center;margin-top:-10px">${p.custom
         ? `Changed for ${ymLabel(p.ym)} · default ${money(r.amount)} on day ${r.day} · <button type="button" class="link" data-action="month-amount-reset" data-rid="${esc(p.rid)}" data-ym="${esc(p.ym)}">Reset</button>`
         : `Default: ${money(r.amount)} on day ${r.day} of every month`}</p>
-      <label class="field"><span class="label">Date</span><input type="date" name="date" value="${p.date}" min="${p.ym}-01" max="${p.ym}-${pad(daysIn(p.ym))}" required></label>
+      <label class="field"><span class="label">Date ${verb}</span><input type="date" name="date" value="${ahead ? todayISO() : p.date}" required><span class="hint">For ${ymLabel(p.ym)}, even if you ${p.type === 'income' ? 'receive' : 'pay'} it in another month.</span></label>
       <button class="btn btn-primary btn-lg btn-block">${ic('check')} Mark as ${verb}</button>
-      <button type="button" class="btn btn-block" data-action="month-amount" data-rid="${esc(p.rid)}" data-ym="${esc(p.ym)}">Not ${verb} yet — save amount &amp; date for ${ymLabel(p.ym)}</button>
+      <button type="button" class="btn btn-block" data-action="month-amount" data-rid="${esc(p.rid)}" data-ym="${esc(p.ym)}">Not ${verb} yet — save amount${ahead ? '' : ' &amp; date'} for ${ymLabel(p.ym)}</button>
       <div class="btn-row" style="justify-content:center">
-        <button type="button" class="btn btn-ghost btn-sm" data-action="skip" data-rid="${esc(p.rid)}" data-ym="${esc(p.ym)}">${ic('skip', 16)} Skip this month</button>
+        <button type="button" class="btn btn-ghost btn-sm" data-action="skip" data-rid="${esc(p.rid)}" data-ym="${esc(p.ym)}">${ic('skip', 16)} Skip ${monthName(p.ym)}</button>
         <button type="button" class="btn btn-ghost btn-sm" data-action="edit-recurring" data-id="${esc(r.id)}">${ic('edit', 16)} Edit fixed payment</button>
       </div>
     </form>`);
@@ -1871,6 +1969,20 @@ function recurringForm(r) {
       <div class="sheet-actions">
         ${isNew ? '' : `<button type="button" class="btn btn-danger" data-action="delete-recurring" data-id="${esc(r.id)}">${ic('trash', 18)} Delete</button>`}
         <button class="btn btn-primary btn-lg">${isNew ? 'Create' : 'Save'}</button>
+      </div>
+    </form>`);
+}
+
+/** "Money I have now": the point carrying over starts from. */
+function carryForm() {
+  const have = inHand();
+  openSheet('Money I have now', `
+    <form class="form" data-form="carry">
+      <p class="hint">Add up what you have today: bank, mobile money and cash. From ${ymLabel(ymNow())} on, what’s left moves into the next month. Earlier months stay as they are.</p>
+      <label class="field"><span class="label">Total (${esc(S.data.settings.currency)})</span><input name="amount" inputmode="decimal" value="${have != null && have >= 0 ? have : ''}" required autocomplete="off" autofocus></label>
+      <div class="sheet-actions">
+        ${have != null ? '<button type="button" class="btn" data-action="carry-off">Stop carrying over</button>' : ''}
+        <button class="btn btn-primary btn-lg">Save</button>
       </div>
     </form>`);
 }
@@ -2212,17 +2324,22 @@ function calcKeyOf(key) {
    Actions & form handlers
    ====================================================================== */
 
-function findPending(id) {
-  return pendingFor(S.month).find(p => p.id === id);
+function findPending(id, ym = S.month) {
+  return pendingFor(ym).find(p => p.id === id);
 }
 
 function payPending(p, amount, date) {
   if (!p.virtual) {
-    mutate(d => { const t = d.transactions.find(x => x.id === p.id); t.paid = true; }, `Marked as ${p.type === 'income' ? 'received' : 'paid'}`);
+    mutate(d => {
+      const t = d.transactions.find(x => x.id === p.id);
+      t.paid = true;
+      if (ymOf(t.date) > ymNow()) { t.forYm = ymOf(t.date); t.date = todayISO(); } // paid early: the money moves today
+    }, `Marked as ${p.type === 'income' ? 'received' : 'paid'}`);
     return;
   }
   mutate(d => d.transactions.push({
     id: uid(), created: Date.now(), type: p.type, amount, category: p.category, note: p.note, date, paid: true, recurringId: p.rid,
+    ...(ymOf(date) !== p.ym ? { forYm: p.ym } : {}),
   }), `${p.note} ${p.type === 'income' ? 'received' : 'paid'}`);
 }
 
@@ -2330,12 +2447,22 @@ const ACTIONS = {
     box.scrollIntoView({ block: 'nearest' });
   },
   quickpay: el => {
-    const p = findPending(el.dataset.id);
-    // Paying during the current month records today's date; catching up on an old month keeps the planned date.
-    if (p) payPending(p, p.amount, p.ym === ymNow() ? todayISO() : p.date);
+    const p = findPending(el.dataset.id, el.dataset.ym);
+    // Paying this month's or a later month's bill records today's date; catching up on an old month keeps the planned date.
+    if (p) payPending(p, p.amount, p.ym >= ymNow() ? todayISO() : p.date);
+  },
+  'ahead-toggle': () => {
+    S.ahead = !S.ahead;
+    render();
+    $('[data-action="ahead-toggle"]').focus({ preventScroll: true });
+  },
+  carry: carryForm,
+  'carry-off': () => {
+    closeSheet();
+    mutate(d => { d.settings.carry = null; }, 'Months are separate again');
   },
   'open-pending': el => {
-    const p = findPending(el.dataset.id);
+    const p = findPending(el.dataset.id, el.dataset.ym);
     if (!p) return;
     if (p.virtual) payForm(p); else txForm(p);
   },
@@ -2391,9 +2518,10 @@ const ACTIONS = {
     const amount = parseAmount(form.amount.value);
     if (!(amount > 0)) return invalid(form, 'amount');
     const date = form.date.value;
-    if (ymOf(date) !== el.dataset.ym) return invalid(form, 'date');
+    // A date outside the month is when it would be paid, not a new planned day.
+    const day = ymOf(date) === el.dataset.ym ? Number(date.slice(8)) : undefined;
     closeSheet();
-    setOverride(el.dataset.rid, el.dataset.ym, amount, Number(date.slice(8)));
+    setOverride(el.dataset.rid, el.dataset.ym, amount, day);
     toast(`Saved for ${ymLabel(el.dataset.ym)}`);
   },
   'month-amount-reset': el => {
@@ -2553,7 +2681,10 @@ const FORMS = {
     };
     let part = entry.paid ? 0 : parseAmount(fd.get('part') || '');
     if (Number.isNaN(part) || part > amount) return invalid(form, 'part');
+    const plannedYm = ymOf(entry.date);
     if (part === amount) { part = 0; entry.paid = true; entry.date = todayISO(); } // all of it: simply paid
+    // Paid now but dated in a later month: the money moves today, for that month.
+    if (entry.paid && plannedYm > ymNow()) { entry.date = todayISO(); entry.forYm = plannedYm; }
     closeSheet();
     const done = entry.type === 'income' ? 'received' : 'paid';
     const message = part ? `${fmtShort(part)} ${done} · ${fmtShort(round2(amount - part))} left`
@@ -2567,14 +2698,27 @@ const FORMS = {
           rest.amount = round2(rest.amount + t.amount - amount);
           if (rest.amount <= 0) d.transactions = d.transactions.filter(x => x !== rest);
         }
+        const before = t.date;
         Object.assign(t, entry);
+        if (t.paid && t.recurringId && !t.forYm && ymOf(before) !== ymOf(t.date)) t.forYm = ymOf(before); // still the same month's bill
+        if (!t.paid && t.forYm && t.date === before) t.date = `${t.forYm}-01`; // unpaid again: back to its own month
+        if (!t.paid || t.forYm === ymOf(t.date)) delete t.forYm;
       } else {
         t = { id: uid(), created: Date.now(), recurringId: null, ...entry };
         d.transactions.push(t);
       }
       if (part) payPart(d, t, part);
     }, message);
-    if (ymOf(entry.date) !== S.month) { S.month = ymOf(entry.date); render(); }
+    const saved = S.data.transactions.find(x => x.id === id) || entry;
+    if (ymOf(saved.date) !== S.month && saved.forYm !== S.month) { S.month = ymOf(saved.date); render(); }
+  },
+
+  carry(form, fd) {
+    const amount = parseAmount(fd.get('amount'));
+    if (!fd.get('amount').trim() || Number.isNaN(amount)) return invalid(form, 'amount');
+    const ym = ymNow();
+    closeSheet();
+    mutate(d => { d.settings.carry = { ym, start: round2(amount - paidNet(k => k >= ym)) }; }, 'Saved. What’s left now carries over');
   },
 
   'list-paste'(form, fd) {

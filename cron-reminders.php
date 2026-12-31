@@ -77,7 +77,8 @@ function pendingExpenses(array $data, string $ym): array
     }
     $linked = [];
     foreach ($data['transactions'] ?? [] as $t) {
-        if (!empty($t['recurringId']) && substr($t['date'], 0, 7) === $ym) {
+        // forYm: paid in another month than the one it is for (see billYm() in js/app.js).
+        if (!empty($t['recurringId']) && ($t['forYm'] ?? substr($t['date'], 0, 7)) === $ym) {
             $linked[$t['recurringId']] = true;
         }
     }
